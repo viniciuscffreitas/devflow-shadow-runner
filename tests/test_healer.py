@@ -450,6 +450,48 @@ class TestSelfHealerPersistsPatches:
         assert row["reasoning"] == "fix"
         assert row["file_count"] == 1
 
+    def test_verdict_healing_patches_emits_baseline_sha256_per_file(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        """Phase 1 Task 1.1 — apply-last-heal needs per-file baseline sha256
+        to detect host drift before overwriting. Schema is additive: existing
+        keys (attempt, diff_path, summary_path, reasoning, file_count) stay,
+        new 'files' list carries (path, stored_relpath, baseline_sha256)."""
+        import hashlib
+
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt 0 stderr": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="42\n")],
+                    reasoning="bump",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 0]),
+        )
+        result = healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        entries = result.final_verdict.healing_patches
+        assert len(entries) == 1
+        row = entries[0]
+        assert "files" in row, "healing_patches dict must expose a per-file list"
+        assert len(row["files"]) == 1
+        f = row["files"][0]
+        assert f["path"] == "src/value.txt"
+        assert f["stored_relpath"] == "patches/attempt-2/files/src/value.txt"
+        expected_sha = hashlib.sha256(b"0\n").hexdigest()
+        assert f["baseline_sha256"] == expected_sha
+
     def test_patches_cumulative_across_multiple_attempts(
         self, project_dir: Path, tmp_path: Path
     ) -> None:

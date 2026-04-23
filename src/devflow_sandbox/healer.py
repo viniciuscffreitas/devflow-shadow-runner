@@ -19,6 +19,7 @@ Separation of concerns:
 from __future__ import annotations
 
 import difflib
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -292,20 +293,20 @@ def _persist_patch(
     files_root.mkdir(parents=True, exist_ok=True)
 
     diff_chunks: list[str] = []
+    files_out: list[dict[str, Any]] = []
     for rewrite in patch.files_to_update:
         rel = Path(rewrite.path)
         parts = rel.parts
         if not parts:
             continue
         first, *rest = parts
-        original_text = ""
+        original_bytes = b""
         src_dir = next((s for s in source_dirs if s.name == first), None)
         if src_dir is not None and rest:
             original_path = src_dir.joinpath(*rest)
             if original_path.is_file():
-                original_text = original_path.read_text(
-                    encoding="utf-8", errors="replace"
-                )
+                original_bytes = original_path.read_bytes()
+        original_text = original_bytes.decode("utf-8", errors="replace")
         new_text = rewrite.content
         diff_lines = difflib.unified_diff(
             original_text.splitlines(keepends=True),
@@ -317,6 +318,12 @@ def _persist_patch(
         target = files_root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(new_text.encode("utf-8"))
+
+        files_out.append({
+            "path": rewrite.path,
+            "stored_relpath": str(target.relative_to(artifacts_dir)),
+            "baseline_sha256": hashlib.sha256(original_bytes).hexdigest(),
+        })
 
     diff_path = base / "diff.patch"
     diff_path.write_text("".join(diff_chunks), encoding="utf-8")
@@ -340,6 +347,7 @@ def _persist_patch(
         "summary_path": str(summary_path.relative_to(artifacts_dir)),
         "reasoning": patch.reasoning,
         "file_count": len(patch.files_to_update),
+        "files": files_out,
     }
 
 
