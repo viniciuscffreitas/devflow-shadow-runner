@@ -16,7 +16,7 @@ from typing import Annotated
 import typer
 
 import devflow_sandbox
-from devflow_sandbox.arch import detect_host_arch
+from devflow_sandbox.arch import Arch, detect_host_arch
 from devflow_sandbox.claude_proposer import ClaudeSubprocessProposer
 from devflow_sandbox.errors import SandboxError
 from devflow_sandbox.healer import SelfHealer
@@ -177,9 +177,78 @@ def heal_cmd(
 
 
 @app.command()
-def lock() -> None:
-    """[M4] Resolve tags -> digests e escreve sandbox.lock.yaml."""
-    raise NotImplementedError("lock será implementado em M4.")
+def lock(
+    config: Annotated[Path, typer.Option("--config", help="Caminho do sandbox.yaml")],
+    output: Annotated[
+        Path, typer.Option("--output", help="Caminho destino do sandbox.lock.yaml")
+    ],
+    image: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--image",
+            help=(
+                "Override KEY=REF para mapear image_ref lógico (ex.: runner) "
+                "ao ref real resolvível (ex.: alpine:3.19). Pode repetir."
+            ),
+        ),
+    ] = None,
+    arch: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--arch",
+            help=(
+                "Arquiteturas a resolver (ex.: arm64, x86_64). "
+                "Default: apenas o arch do host."
+            ),
+        ),
+    ] = None,
+) -> None:
+    """Resolve tags -> digests e escreve sandbox.lock.yaml.
+
+    Para cada image_ref em sandbox.yaml (runner + sidecars):
+      * ``repo@sha256:...`` já pinado é copiado direto.
+      * Tags (``alpine:3.19``) são resolvidas via ``docker pull`` por arch.
+      * Nomes lógicos (``runner``) exigem ``--image KEY=REF`` para apontar
+        qual imagem real o lock deve pinar.
+    """
+    from devflow_sandbox.lock import parse_image_override, resolve_and_write
+
+    image_list = image or []
+    arch_list = arch or []
+    overrides = [parse_image_override(item) for item in image_list]
+
+    arches: list[Arch] = (
+        [_arch_from_name(name) for name in arch_list]
+        if arch_list
+        else [detect_host_arch()]
+    )
+
+    try:
+        resolved = resolve_and_write(
+            config_path=config,
+            lock_path=output,
+            overrides=overrides,
+            arches=arches,
+        )
+    except SandboxError as e:
+        typer.echo(f"[sandbox error] {e}", err=True)
+        raise typer.Exit(code=70) from e
+
+    typer.echo(
+        f"lock written: {output} "
+        f"(images={len(resolved.images)}, arches={[a.name for a in arches]})"
+    )
+
+
+def _arch_from_name(name: str) -> Arch:
+    canonical = name.lower()
+    if canonical in ("arm64", "aarch64"):
+        return Arch(name="arm64", docker_platform="linux/arm64")
+    if canonical in ("x86_64", "amd64"):
+        return Arch(name="x86_64", docker_platform="linux/amd64")
+    raise typer.BadParameter(
+        f"arch {name!r} não suportado. Use 'arm64' ou 'x86_64'."
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover
