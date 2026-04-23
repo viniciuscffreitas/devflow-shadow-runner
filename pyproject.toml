@@ -39,6 +39,7 @@ pythonpath = ["src"]
 addopts = "-v --tb=short"
 markers = [
     "docker: testes que exigem Docker daemon rodando (skip automático se ausente)",
+    "claude_cli: testes que exigem binário 'claude' no PATH (skip automático se ausente)",
 ]
 
 [tool.ruff]
