@@ -114,3 +114,86 @@ def test_apply_last_heal_no_verdict_found(tmp_path: Path) -> None:
     )
     assert result.exit_code != 0
     assert "verdict" in result.output.lower()
+
+
+def test_heal_auto_promote_end_to_end(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`heal --auto-promote` wires through to auto_promote and writes host."""
+    from devflow_sandbox import cli as cli_mod
+    from devflow_sandbox.healer import HealResult
+    from devflow_sandbox.lifecycle import Verdict
+
+    source_root = tmp_path / "pkg"
+    source_root.mkdir()
+    (source_root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    artifacts = tmp_path / "artifacts"
+    stored = artifacts / "patches" / "attempt-2" / "files" / "pkg" / "app.py"
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"x = 2\n")
+
+    fake_verdict = Verdict(
+        snapshot_hash="deadbeef",
+        exit_code=0,
+        result="pass",
+        healed=True,
+        heal_attempts=2,
+        healing_patches=[
+            {
+                "attempt": 2,
+                "files": [{
+                    "path": "pkg/app.py",
+                    "stored_relpath": "patches/attempt-2/files/pkg/app.py",
+                    "baseline_sha256": _sha(b"x = 1\n"),
+                }],
+            }
+        ],
+    )
+
+    class _FakeHealer:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def heal(self, **kwargs) -> HealResult:
+            return HealResult(
+                final_verdict=fake_verdict,
+                healed=True,
+                attempts=2,
+                patches_applied=1,
+            )
+
+    class _FakeProposer:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "SelfHealer", _FakeHealer)
+    monkeypatch.setattr(cli_mod, "ClaudeSubprocessProposer", _FakeProposer)
+
+    config = tmp_path / "sandbox.yaml"
+    config.write_text("", encoding="utf-8")
+    lock = tmp_path / "sandbox.lock.yaml"
+    lock.write_text("", encoding="utf-8")
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "heal",
+            "--config", str(config),
+            "--lock", str(lock),
+            "--source", str(source_root),
+            "--wiki", str(wiki),
+            "--artifacts", str(artifacts),
+            "--auto-promote",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "auto-promote: applied" in result.output
+    assert (source_root / "app.py").read_text() == "x = 2\n"
+
+    log_path = artifacts / "apply_heal.log.jsonl"
+    entry = json.loads(log_path.read_text(encoding="utf-8").strip())
+    assert entry["outcome"] == "applied"
+    assert entry["attempt"] == 2

@@ -134,6 +134,16 @@ def heal_cmd(
             help="Binário claude a invocar (default: 'claude' no PATH).",
         ),
     ] = "claude",
+    auto_promote_flag: Annotated[
+        bool,
+        typer.Option(
+            "--auto-promote/--no-auto-promote",
+            help=(
+                "Se o healer fechar com pass+healed, aplica os patches no host "
+                "automaticamente (com guarda de drift sha256). Default: off."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Roda test + self-healing loop com ClaudeSubprocessProposer.
 
@@ -173,6 +183,17 @@ def heal_cmd(
     )
     typer.echo(f"snapshot: {v.snapshot_hash}")
     typer.echo(f"artifacts: {artifacts / 'verdict.json'}")
+
+    if auto_promote_flag:
+        from devflow_sandbox.auto_promote import auto_promote
+
+        outcome = auto_promote(
+            verdict=v.to_dict(),
+            artifacts_dir=artifacts,
+            source_roots=list(source),
+        )
+        typer.echo(f"auto-promote: {outcome.value}")
+
     raise typer.Exit(code=v.exit_code)
 
 
