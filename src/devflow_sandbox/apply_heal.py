@@ -41,7 +41,8 @@ def load_last_verdict(artifacts_root: Path) -> dict[str, Any]:
         raise NoVerdictFoundError(f"no verdict.json under {artifacts_root}")
     candidates.sort(key=lambda p: (p.stat().st_mtime, str(p)))
     newest = candidates[-1]
-    return json.loads(newest.read_text(encoding="utf-8"))
+    data: dict[str, Any] = json.loads(newest.read_text(encoding="utf-8"))
+    return data
 
 
 @dataclass(frozen=True, slots=True)

@@ -54,7 +54,7 @@ def should_auto_promote(verdict: dict[str, Any]) -> bool:
 
 
 def _pick_entry(verdict: dict[str, Any]) -> dict[str, Any]:
-    candidates = [
+    candidates: list[dict[str, Any]] = [
         p for p in verdict.get("healing_patches") or [] if p.get("files")
     ]
     return candidates[-1]
