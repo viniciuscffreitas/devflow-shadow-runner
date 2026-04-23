@@ -48,6 +48,14 @@ class TestShouldAutoPromote:
         v = _verdict_dict(healing_patches=[{"attempt": 1, "files": []}])
         assert should_auto_promote(v) is False
 
+    def test_off_when_exit_code_is_none(self) -> None:
+        """None must NOT pass as zero — spec says exit_code == 0, not 'falsy'."""
+        v = _verdict_dict(
+            healing_patches=[{"attempt": 1, "files": [{"path": "p"}]}]
+        )
+        v["exit_code"] = None
+        assert should_auto_promote(v) is False
+
 
 class TestAutoPromote:
     def test_records_applied_outcome(self, tmp_path: Path) -> None:

@@ -47,7 +47,7 @@ def should_auto_promote(verdict: dict[str, Any]) -> bool:
         return False
     if not verdict.get("healed"):
         return False
-    if (verdict.get("exit_code") or 0) != 0:
+    if verdict.get("exit_code") != 0:
         return False
     patches = verdict.get("healing_patches") or []
     return any(p.get("files") for p in patches)
@@ -57,6 +57,10 @@ def _pick_entry(verdict: dict[str, Any]) -> dict[str, Any]:
     candidates: list[dict[str, Any]] = [
         p for p in verdict.get("healing_patches") or [] if p.get("files")
     ]
+    if not candidates:
+        raise MissingPatchArtifactError(
+            "auto_promote invariant violated: no healing_patches entry with files"
+        )
     return candidates[-1]
 
 

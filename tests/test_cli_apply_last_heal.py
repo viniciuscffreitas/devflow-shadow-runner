@@ -93,7 +93,7 @@ def test_apply_last_heal_exits_nonzero_on_drift(tmp_path: Path) -> None:
             "--source", str(source_root),
         ],
     )
-    assert result.exit_code != 0
+    assert result.exit_code == 2
     assert "drift" in result.output.lower()
     assert (source_root / "app.py").read_text() == "x = 99\n"
 

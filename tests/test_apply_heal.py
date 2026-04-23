@@ -157,3 +157,29 @@ class TestApplyHealEntry:
             apply_heal_entry(
                 entry, artifacts_dir=artifacts, source_roots=[source_root]
             )
+
+    def test_rejects_stored_relpath_escape(self, tmp_path: Path) -> None:
+        """stored_relpath is verdict-provided data — must not escape artifacts_dir."""
+        source_root, artifacts, entry = _build_artifacts(
+            tmp_path, "src_root", "app.py",
+            original="x\n", rewritten="y\n",
+        )
+        entry["files"][0]["stored_relpath"] = "../outside.py"
+        (tmp_path / "outside.py").write_bytes(b"y\n")
+        with pytest.raises(MissingPatchArtifactError):
+            apply_heal_entry(
+                entry, artifacts_dir=artifacts, source_roots=[source_root]
+            )
+
+    def test_rejects_absolute_stored_relpath(self, tmp_path: Path) -> None:
+        source_root, artifacts, entry = _build_artifacts(
+            tmp_path, "src_root", "app.py",
+            original="x\n", rewritten="y\n",
+        )
+        malicious = tmp_path / "elsewhere.py"
+        malicious.write_bytes(b"y\n")
+        entry["files"][0]["stored_relpath"] = str(malicious)
+        with pytest.raises(MissingPatchArtifactError):
+            apply_heal_entry(
+                entry, artifacts_dir=artifacts, source_roots=[source_root]
+            )

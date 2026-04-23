@@ -92,9 +92,14 @@ def apply_heal_entry(
         )
 
     plans: list[tuple[Path, Path, str]] = []
+    artifacts_root_resolved = artifacts_dir.resolve()
     for f in files:
         host_path = _resolve_host_path(f["path"], source_roots)
-        stored = artifacts_dir / f["stored_relpath"]
+        stored = (artifacts_dir / f["stored_relpath"]).resolve()
+        if not stored.is_relative_to(artifacts_root_resolved):
+            raise MissingPatchArtifactError(
+                f"stored_relpath escapes artifacts_dir: {f['stored_relpath']!r}"
+            )
         if not stored.is_file():
             raise MissingPatchArtifactError(f"stored patch file missing: {stored}")
         current_bytes = host_path.read_bytes() if host_path.is_file() else b""
