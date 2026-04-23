@@ -251,5 +251,100 @@ def _arch_from_name(name: str) -> Arch:
     )
 
 
+@app.command("apply-last-heal")
+def apply_last_heal_cmd(
+    artifacts: Annotated[
+        Path,
+        typer.Option(
+            "--artifacts",
+            help="Diretório com verdict.json (mesmo usado por test/heal).",
+        ),
+    ],
+    source: Annotated[
+        list[Path],
+        typer.Option(
+            "--source",
+            help="Diretórios de fonte do host (repetir para múltiplos).",
+        ),
+    ],
+    attempt: Annotated[
+        int | None,
+        typer.Option(
+            "--attempt",
+            help=(
+                "Índice específico em healing_patches (1-based). "
+                "Default: última entrada com 'files' não-vazio."
+            ),
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Mostra o plano sem escrever no host.",
+        ),
+    ] = False,
+) -> None:
+    """Aplica patches propostos pelo healer no host (feedback loop do V3)."""
+    from devflow_sandbox.apply_heal import (
+        MissingPatchArtifactError,
+        NoVerdictFoundError,
+        PatchDriftError,
+        apply_heal_entry,
+        load_last_verdict,
+    )
+
+    try:
+        verdict = load_last_verdict(artifacts)
+    except NoVerdictFoundError as e:
+        typer.echo(f"[apply-last-heal] no verdict.json: {e}", err=True)
+        raise typer.Exit(code=1) from e
+
+    entries = [e for e in verdict.get("healing_patches", []) if e.get("files")]
+    if not entries:
+        typer.echo(
+            "[apply-last-heal] no healing_patches with 'files' — nothing to apply",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if attempt is None:
+        entry = entries[-1]
+    else:
+        match = [e for e in entries if e.get("attempt") == attempt]
+        if not match:
+            typer.echo(f"[apply-last-heal] attempt {attempt} not found", err=True)
+            raise typer.Exit(code=1)
+        entry = match[0]
+
+    n_files = len(entry["files"])
+    typer.echo(f"Applying patch to {n_files} files (Attempt {entry['attempt']})")
+    if dry_run:
+        typer.echo("--- dry-run: planned writes ---")
+        for f in entry["files"]:
+            typer.echo(f"  {f['path']} <- {f['stored_relpath']}")
+
+    try:
+        plan = apply_heal_entry(
+            entry,
+            artifacts_dir=artifacts,
+            source_roots=list(source),
+            dry_run=dry_run,
+        )
+    except PatchDriftError as e:
+        typer.echo(f"[apply-last-heal] drift detected: {e}", err=True)
+        raise typer.Exit(code=2) from e
+    except MissingPatchArtifactError as e:
+        typer.echo(f"[apply-last-heal] artifact error: {e}", err=True)
+        raise typer.Exit(code=3) from e
+
+    if dry_run:
+        typer.echo(f"dry-run complete: would apply {plan.planned_count} files")
+    else:
+        for af in plan.applied:
+            typer.echo(f"  wrote {af.host_path}")
+        typer.echo(f"done: applied {len(plan.applied)} files")
+
+
 if __name__ == "__main__":  # pragma: no cover
     app()
