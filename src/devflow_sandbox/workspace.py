@@ -1,0 +1,122 @@
+"""Workspace temporário para self-healing.
+
+Princípio: patches experimentais NUNCA tocam arquivos originais do usuário.
+O WorkspaceCopy cria uma cópia independente (config + lock + sources) em
+diretório temporário, onde o healer pode experimentar livremente.
+
+Se o usuário usar git, isso evita polluição do working tree com patches
+falhos. Se não usar, evita destruição acidental.
+
+Segurança: ``apply_file_rewrites`` rejeita paths com ``..`` ou absolutos
+para prevenir patch injection (LLM comprometido tentando escrever em
+``/etc/passwd`` é bloqueado aqui, não confiamos na boa-fé do proposer).
+"""
+
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from devflow_sandbox.errors import SandboxError
+
+
+@dataclass(frozen=True, slots=True)
+class FileRewrite:
+    """Instrução atômica: sobrescrever ``path`` com ``content``.
+
+    ``path`` é relativo à raiz do workspace. Paths absolutos ou com ``..``
+    são rejeitados em apply.
+    """
+
+    path: str
+    content: str
+
+
+@dataclass(slots=True)
+class WorkspaceCopy:
+    """Árvore temporária com config + lock + sources.
+
+    Cria estrutura:
+        root/
+          sandbox.yaml       <- cópia de original_config
+          sandbox.lock.yaml  <- cópia de original_lock
+          <src_name>/        <- cópia 1:1 de cada original_sources[i]
+    """
+
+    root: Path
+    original_config: Path
+    original_lock: Path
+    original_sources: list[Path]
+    _materialized: bool = field(default=False)
+
+    @property
+    def config_path(self) -> Path:
+        return self.root / self.original_config.name
+
+    @property
+    def lock_path(self) -> Path:
+        return self.root / self.original_lock.name
+
+    @property
+    def source_paths(self) -> list[Path]:
+        return [self.root / s.name for s in self.original_sources]
+
+    def materialize(self) -> None:
+        if self._materialized:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.original_config, self.config_path)
+        shutil.copy2(self.original_lock, self.lock_path)
+        for src in self.original_sources:
+            dest = self.root / src.name
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(src, dest)
+        self._materialized = True
+
+    def apply_file_rewrites(self, rewrites: list[FileRewrite]) -> None:
+        if not self._materialized:
+            raise SandboxError(
+                "apply_file_rewrites chamado antes de materialize()."
+            )
+        for r in rewrites:
+            target = _safe_resolve(self.root, r.path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # IMPORTANTE: escrevemos bytes crus para evitar tradução
+            # automática \n -> \r\n do Python no Windows. O container
+            # Linux consome o arquivo com regras POSIX, então CRLF
+            # vazaria bugs sutis (ex.: 'test "$(cat x)" = "42"' vira
+            # comparação com "42\r").
+            target.write_bytes(r.content.encode("utf-8"))
+
+    def cleanup(self) -> None:
+        if self.root.exists():
+            shutil.rmtree(self.root, ignore_errors=True)
+        self._materialized = False
+
+    def __enter__(self) -> WorkspaceCopy:
+        self.materialize()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.cleanup()
+
+
+def _safe_resolve(root: Path, relative: str) -> Path:
+    """Resolve ``relative`` dentro de ``root``. Levanta SandboxError se escapar."""
+    # Rejeita paths absolutos POSIX (/) E Windows (C:/) antes de qualquer outra coisa.
+    if relative.startswith(("/", "\\")) or Path(relative).is_absolute():
+        raise SandboxError(
+            f"Path absoluto proibido em FileRewrite: {relative!r}"
+        )
+    rel = Path(relative)
+    candidate = (root / rel).resolve()
+    root_resolved = root.resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError as e:
+        raise SandboxError(
+            f"Path escapa do workspace (tentativa de ..): {relative!r}"
+        ) from e
+    return candidate

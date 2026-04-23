@@ -1,0 +1,233 @@
+"""Self-healing loop para o Shadow Runner.
+
+Estratégia **Workspace Copy**: patches experimentais nunca tocam arquivos
+originais. Uma cópia (config + lock + sources) é materializada em diretório
+temporário. O healer aplica patches a essa cópia e re-executa o orchestrator
+apontando para ela.
+
+Arquitetura:
+- PatchProposer: protocolo callable (HealContext) -> PatchResponse | None
+- SelfHealer: loop de até N tentativas (default 3)
+- WorkspaceCopy: isolamento dos arquivos
+
+Separation of concerns:
+- Proposer decide **o que** mudar (política, pode ser determinístico ou LLM)
+- Healer decide **quando** parar (sucesso, sem patch disponível, ou max atingido)
+- Orchestrator roda o ciclo de vida (sem saber do healing)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from devflow_sandbox.lifecycle import Verdict
+from devflow_sandbox.memory import ResolutionRecord, SandboxMemory
+from devflow_sandbox.orchestrator import HealContext, Orchestrator
+from devflow_sandbox.workspace import FileRewrite, WorkspaceCopy
+
+
+@dataclass(frozen=True, slots=True)
+class PatchResponse:
+    """Resposta do PatchProposer — arquivos a reescrever + raciocínio."""
+
+    files_to_update: list[FileRewrite]
+    reasoning: str
+
+
+class PatchProposer(Protocol):
+    """Callable que propõe um patch dado um HealContext.
+
+    Retorna ``None`` quando não sabe como consertar (healer para o loop).
+    """
+
+    def __call__(self, context: HealContext) -> PatchResponse | None: ...
+
+
+@dataclass(slots=True)
+class DeterministicPatchProposer:
+    """Proposer determinístico — útil para testes + fallback off-line.
+
+    Rules: dict de substring (no stderr) -> PatchResponse. Primeira regra
+    cuja chave é encontrada no stderr ganha. Insertion order preservada
+    (Python 3.7+).
+    """
+
+    rules: dict[str, PatchResponse]
+
+    def __call__(self, context: HealContext) -> PatchResponse | None:
+        for needle, patch in self.rules.items():
+            if needle in context.stderr_tail or needle in context.stdout_tail:
+                return patch
+        return None
+
+
+@dataclass(slots=True)
+class HealResult:
+    """Resultado do loop de cura."""
+
+    final_verdict: Verdict
+    healed: bool
+    attempts: int
+    patches_applied: int
+
+    def merge_into(self, base: Verdict) -> Verdict:
+        """Copia campos do final_verdict + healed + attempts para ``base``."""
+        merged = self.final_verdict
+        merged.healed = self.healed
+        merged.heal_attempts = self.attempts
+        return merged
+
+
+OrchestratorFactory = Callable[..., Any]
+
+
+@dataclass(slots=True)
+class SelfHealer:
+    """Loop Observe -> Diagnose -> Plan -> Act até N tentativas."""
+
+    proposer: PatchProposer
+    workspace_root: Path
+    max_attempts: int = 3
+    orchestrator_factory: OrchestratorFactory = Orchestrator.from_paths
+
+    def heal(
+        self,
+        *,
+        config_path: Path,
+        lock_path: Path,
+        source_dirs: list[Path],
+        wiki_dir: Path,
+        artifacts_dir: Path,
+    ) -> HealResult:
+        """Executa loop de cura. Retorna HealResult com verdict final.
+
+        Contrato:
+        1. Primeira tentativa (attempt=1) é o run inicial, sem patch prévio.
+        2. Se primeira passa: ``healed=False`` (não precisou), ``attempts=1``.
+        3. Se falha, materializa workspace e entra no loop:
+           - Proposer recebe HealContext, retorna patch ou None
+           - None -> para, healed=False
+           - Patch -> aplica no workspace, re-run, incrementa attempts
+        4. Limite ``max_attempts`` alcançado: healed=False, verdict é o último.
+        """
+        memory = SandboxMemory(root=wiki_dir)
+        memory.ensure_initialized()
+
+        workspace = WorkspaceCopy(
+            root=self.workspace_root,
+            original_config=config_path,
+            original_lock=lock_path,
+            original_sources=source_dirs,
+        )
+
+        try:
+            # Attempt 1: roda contra workspace (materializa antes para manter
+            # consistência entre attempts)
+            workspace.materialize()
+
+            last_verdict = self._run_attempt(
+                workspace=workspace,
+                wiki_dir=wiki_dir,
+                artifacts_dir=artifacts_dir,
+            )
+            if last_verdict.result == "pass":
+                return HealResult(
+                    final_verdict=last_verdict,
+                    healed=False,
+                    attempts=1,
+                    patches_applied=0,
+                )
+
+            # Loop de cura
+            patches_applied = 0
+            attempts = 1
+            for heal_i in range(2, self.max_attempts + 1):
+                ctx = HealContext(
+                    snapshot_hash=last_verdict.snapshot_hash,
+                    arch=last_verdict.arch,
+                    exit_code=last_verdict.exit_code,
+                    stderr_tail=last_verdict.run_stderr_tail,
+                    stdout_tail=last_verdict.run_stdout_tail,
+                    attempt=heal_i,
+                    memory_index=memory.consult(),
+                )
+                patch = self.proposer(ctx)
+                if patch is None:
+                    break
+                workspace.apply_file_rewrites(patch.files_to_update)
+                patches_applied += 1
+                attempts = heal_i
+                last_verdict = self._run_attempt(
+                    workspace=workspace,
+                    wiki_dir=wiki_dir,
+                    artifacts_dir=artifacts_dir,
+                )
+                if last_verdict.result == "pass":
+                    memory.record_resolution(
+                        ResolutionRecord(
+                            snapshot_hash=last_verdict.snapshot_hash,
+                            arch=last_verdict.arch,
+                            attempt=heal_i,
+                            patch_summary=patch.reasoning,
+                            timestamp=last_verdict.finished_at or "",
+                        )
+                    )
+                    # Auto-curadoria: promove padrão ao index.md
+                    # (idempotente, não duplica se já existir)
+                    memory.promote_pattern(
+                        failure_signature=_extract_signature(ctx.stderr_tail),
+                        resolution_summary=patch.reasoning,
+                    )
+                    return HealResult(
+                        final_verdict=last_verdict,
+                        healed=True,
+                        attempts=heal_i,
+                        patches_applied=patches_applied,
+                    )
+
+            return HealResult(
+                final_verdict=last_verdict,
+                healed=False,
+                attempts=attempts,
+                patches_applied=patches_applied,
+            )
+        finally:
+            workspace.cleanup()
+
+    def _run_attempt(
+        self,
+        *,
+        workspace: WorkspaceCopy,
+        wiki_dir: Path,
+        artifacts_dir: Path,
+    ) -> Verdict:
+        orc = self.orchestrator_factory(
+            config_path=workspace.config_path,
+            lock_path=workspace.lock_path,
+            source_dirs=workspace.source_paths,
+            wiki_dir=wiki_dir,
+            artifacts_dir=artifacts_dir,
+        )
+        with orc:
+            orc.snapshot()
+            orc.provision()
+            orc.run(verify_hermetic=False)
+            v: Verdict = orc.verdict()
+            return v
+
+
+def _extract_signature(stderr: str) -> str:
+    """Extrai assinatura condensada do stderr para usar como chave no index.
+
+    Primeira linha não-vazia, truncada a 120 chars. Deliberadamente simples —
+    padrões sutis são detectados pelo search_similar_failures (substring),
+    não pela signature.
+    """
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:120]
+    return "(stderr vazio)"
