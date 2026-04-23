@@ -18,6 +18,7 @@ Separation of concerns:
 
 from __future__ import annotations
 
+import difflib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -144,6 +145,7 @@ class SelfHealer:
             # Loop de cura
             patches_applied = 0
             attempts = 1
+            patch_entries: list[dict[str, Any]] = []
             for heal_i in range(2, self.max_attempts + 1):
                 ctx = HealContext(
                     snapshot_hash=last_verdict.snapshot_hash,
@@ -160,11 +162,20 @@ class SelfHealer:
                 workspace.apply_file_rewrites(patch.files_to_update)
                 patches_applied += 1
                 attempts = heal_i
+                patch_entries.append(
+                    _persist_patch(
+                        patch=patch,
+                        attempt=heal_i,
+                        artifacts_dir=artifacts_dir,
+                        source_dirs=source_dirs,
+                    )
+                )
                 last_verdict = self._run_attempt(
                     workspace=workspace,
                     wiki_dir=wiki_dir,
                     artifacts_dir=artifacts_dir,
                 )
+                last_verdict.healing_patches = list(patch_entries)
                 if last_verdict.result == "pass":
                     memory.record_resolution(
                         ResolutionRecord(
@@ -217,6 +228,79 @@ class SelfHealer:
             orc.run(verify_hermetic=False)
             v: Verdict = orc.verdict()
             return v
+
+
+def _persist_patch(
+    *,
+    patch: PatchResponse,
+    attempt: int,
+    artifacts_dir: Path,
+    source_dirs: list[Path],
+) -> dict[str, Any]:
+    """Serialize an applied patch to ``<artifacts>/patches/attempt-<n>/``.
+
+    Layout:
+        attempt-<n>/diff.patch         concatenated unified diff (all files)
+        attempt-<n>/summary.md         reasoning + file list
+        attempt-<n>/files/<relpath>    rewritten file content (bytes verbatim)
+
+    Returns a dict entry suitable for ``Verdict.healing_patches``. Path fields
+    are stored as strings relative to ``artifacts_dir`` for portability.
+    """
+    base = artifacts_dir / "patches" / f"attempt-{attempt}"
+    files_root = base / "files"
+    files_root.mkdir(parents=True, exist_ok=True)
+
+    diff_chunks: list[str] = []
+    for rewrite in patch.files_to_update:
+        rel = Path(rewrite.path)
+        parts = rel.parts
+        if not parts:
+            continue
+        first, *rest = parts
+        original_text = ""
+        src_dir = next((s for s in source_dirs if s.name == first), None)
+        if src_dir is not None and rest:
+            original_path = src_dir.joinpath(*rest)
+            if original_path.is_file():
+                original_text = original_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+        new_text = rewrite.content
+        diff_lines = difflib.unified_diff(
+            original_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{rewrite.path}",
+            tofile=f"b/{rewrite.path}",
+        )
+        diff_chunks.append("".join(diff_lines))
+        target = files_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(new_text.encode("utf-8"))
+
+    diff_path = base / "diff.patch"
+    diff_path.write_text("".join(diff_chunks), encoding="utf-8")
+
+    summary_lines = [
+        f"# Heal attempt {attempt}",
+        "",
+        "## Reasoning",
+        patch.reasoning or "(no reasoning provided)",
+        "",
+        "## Files changed",
+    ]
+    for rewrite in patch.files_to_update:
+        summary_lines.append(f"- `{rewrite.path}`")
+    summary_path = base / "summary.md"
+    summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+
+    return {
+        "attempt": attempt,
+        "diff_path": str(diff_path.relative_to(artifacts_dir)),
+        "summary_path": str(summary_path.relative_to(artifacts_dir)),
+        "reasoning": patch.reasoning,
+        "file_count": len(patch.files_to_update),
+    }
 
 
 def _extract_signature(stderr: str) -> str:

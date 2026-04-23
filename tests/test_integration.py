@@ -107,7 +107,7 @@ class TestEndToEndHappyPath:
 
         verdict_path = alpine_project["artifacts"] / "verdict.json"
         data = json.loads(verdict_path.read_text(encoding="utf-8"))
-        assert data["schema_version"] == 1
+        assert data["schema_version"] == 2
         assert data["result"] == "pass"
         assert data["exit_code"] == 0
 
@@ -150,6 +150,7 @@ class TestVerdictSchemaInvariant:
             "run_stderr_tail",
             "healed",
             "heal_attempts",
+            "healing_patches",
             "schema_version",
         }
         assert set(data.keys()) == expected_keys

@@ -72,20 +72,21 @@ class TestVerdictSerialization:
             "run_stderr_tail",
             "healed",
             "heal_attempts",
+            "healing_patches",
             "schema_version",
         }
         assert set(j.keys()) == expected
 
     def test_verdict_includes_schema_version(self) -> None:
         v = Verdict.empty()
-        assert v.to_dict()["schema_version"] == 1
+        assert v.to_dict()["schema_version"] == 2
 
     def test_verdict_writes_to_file(self, tmp_path: Path) -> None:
         v = Verdict.empty()
         out = tmp_path / "verdict.json"
         v.write(out)
         assert out.exists()
-        assert json.loads(out.read_text(encoding="utf-8"))["schema_version"] == 1
+        assert json.loads(out.read_text(encoding="utf-8"))["schema_version"] == 2
 
 
 class TestLifecycleState:

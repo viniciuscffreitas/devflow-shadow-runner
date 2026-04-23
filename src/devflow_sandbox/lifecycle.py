@@ -15,7 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-_VERDICT_SCHEMA_VERSION = 1
+_VERDICT_SCHEMA_VERSION = 2
 
 
 class LifecyclePhase(IntEnum):
@@ -65,6 +65,7 @@ class Verdict:
     run_stderr_tail: str = ""
     healed: bool = False
     heal_attempts: int = 0
+    healing_patches: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def empty(cls) -> Verdict:

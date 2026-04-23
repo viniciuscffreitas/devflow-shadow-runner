@@ -296,6 +296,191 @@ class TestSelfHealerLoop:
         assert not ws_root.exists()
 
 
+class TestSelfHealerPersistsPatches:
+    """Block 4 (DevFlow V3 dogfood): healer serializes applied rewrites to
+    <artifacts>/patches/attempt-<n>/ so the host can inspect + replay fixes
+    without mutating the readonly source mount."""
+
+    def _factory(self, outcomes: list[int]) -> MagicMock:
+        idx = [0]
+
+        def factory(
+            *, config_path: Path, lock_path: Path, source_dirs: list[Path], **kw: object
+        ) -> MagicMock:
+            orc = MagicMock()
+            exit_code = outcomes[idx[0]]
+            orc.snapshot.return_value = f"sha256:attempt{idx[0]}"
+            orc.run.return_value = exit_code
+            v = Verdict.empty()
+            v.exit_code = exit_code
+            v.result = "pass" if exit_code == 0 else "fail"
+            v.run_stderr_tail = f"attempt {idx[0]} stderr"
+            orc.verdict.return_value = v
+            orc.__enter__ = MagicMock(return_value=orc)
+            orc.__exit__ = MagicMock(return_value=None)
+            idx[0] += 1
+            return orc
+
+        return MagicMock(side_effect=factory)
+
+    def test_persists_unified_diff_per_applied_attempt(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt 0 stderr": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="42\n")],
+                    reasoning="bump value",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 0]),
+        )
+        healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        diff_path = artifacts / "patches" / "attempt-2" / "diff.patch"
+        assert diff_path.is_file()
+        diff = diff_path.read_text(encoding="utf-8")
+        assert "--- " in diff and "+++ " in diff
+        assert "src/value.txt" in diff
+        assert "+42" in diff
+        assert "-0" in diff
+
+    def test_persists_new_content_per_applied_attempt(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt 0 stderr": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="42\n")],
+                    reasoning="bump value",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 0]),
+        )
+        healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        new_file = artifacts / "patches" / "attempt-2" / "files" / "src" / "value.txt"
+        assert new_file.is_file()
+        assert new_file.read_text(encoding="utf-8") == "42\n"
+
+    def test_persists_summary_with_reasoning(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt 0 stderr": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="42\n")],
+                    reasoning="bump value to satisfy assertion",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 0]),
+        )
+        healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        summary = (artifacts / "patches" / "attempt-2" / "summary.md").read_text(
+            encoding="utf-8"
+        )
+        assert "bump value to satisfy assertion" in summary
+        assert "src/value.txt" in summary
+
+    def test_verdict_healing_patches_schema_populated(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt 0 stderr": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="42\n")],
+                    reasoning="fix",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 0]),
+        )
+        result = healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        entries = result.final_verdict.healing_patches
+        assert len(entries) == 1
+        row = entries[0]
+        assert row["attempt"] == 2
+        assert row["diff_path"].endswith("patches/attempt-2/diff.patch")
+        assert row["summary_path"].endswith("patches/attempt-2/summary.md")
+        assert row["reasoning"] == "fix"
+        assert row["file_count"] == 1
+
+    def test_patches_cumulative_across_multiple_attempts(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "out"
+        proposer = DeterministicPatchProposer(
+            rules={
+                "attempt": PatchResponse(
+                    files_to_update=[FileRewrite(path="src/value.txt", content="try\n")],
+                    reasoning="retry",
+                )
+            }
+        )
+        healer = SelfHealer(
+            proposer=proposer,
+            workspace_root=tmp_path / "ws",
+            max_attempts=3,
+            orchestrator_factory=self._factory([1, 1, 0]),
+        )
+        result = healer.heal(
+            config_path=project_dir / "sandbox.yaml",
+            lock_path=project_dir / "sandbox.lock.yaml",
+            source_dirs=[project_dir / "src"],
+            wiki_dir=tmp_path / "wiki",
+            artifacts_dir=artifacts,
+        )
+        assert (artifacts / "patches" / "attempt-2" / "diff.patch").is_file()
+        assert (artifacts / "patches" / "attempt-3" / "diff.patch").is_file()
+        assert len(result.final_verdict.healing_patches) == 2
+        assert [e["attempt"] for e in result.final_verdict.healing_patches] == [2, 3]
+
+
 class TestSelfHealerIntegratesWorkspace:
     def test_patches_are_applied_to_workspace_copy(
         self, project_dir: Path, tmp_path: Path

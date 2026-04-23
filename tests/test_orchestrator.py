@@ -199,7 +199,7 @@ class TestVerdict:
         verdict_path = project_paths["artifacts"] / "verdict.json"
         assert verdict_path.exists()
         data = json.loads(verdict_path.read_text(encoding="utf-8"))
-        assert data["schema_version"] == 1
+        assert data["schema_version"] == 2
         assert data["result"] == "pass"
         assert data["arch"] == "x86_64"
         assert v.snapshot_hash.startswith("sha256:")
