@@ -135,6 +135,13 @@ class SelfHealer:
                 artifacts_dir=artifacts_dir,
             )
             if last_verdict.result == "pass":
+                _finalize_verdict(
+                    verdict=last_verdict,
+                    healed=False,
+                    heal_attempts=0,
+                    patches=[],
+                    artifacts_dir=artifacts_dir,
+                )
                 return HealResult(
                     final_verdict=last_verdict,
                     healed=False,
@@ -175,7 +182,6 @@ class SelfHealer:
                     wiki_dir=wiki_dir,
                     artifacts_dir=artifacts_dir,
                 )
-                last_verdict.healing_patches = list(patch_entries)
                 if last_verdict.result == "pass":
                     memory.record_resolution(
                         ResolutionRecord(
@@ -192,6 +198,13 @@ class SelfHealer:
                         failure_signature=_extract_signature(ctx.stderr_tail),
                         resolution_summary=patch.reasoning,
                     )
+                    _finalize_verdict(
+                        verdict=last_verdict,
+                        healed=True,
+                        heal_attempts=heal_i,
+                        patches=patch_entries,
+                        artifacts_dir=artifacts_dir,
+                    )
                     return HealResult(
                         final_verdict=last_verdict,
                         healed=True,
@@ -199,6 +212,13 @@ class SelfHealer:
                         patches_applied=patches_applied,
                     )
 
+            _finalize_verdict(
+                verdict=last_verdict,
+                healed=False,
+                heal_attempts=attempts,
+                patches=patch_entries,
+                artifacts_dir=artifacts_dir,
+            )
             return HealResult(
                 final_verdict=last_verdict,
                 healed=False,
@@ -228,6 +248,26 @@ class SelfHealer:
             orc.run(verify_hermetic=False)
             v: Verdict = orc.verdict()
             return v
+
+
+def _finalize_verdict(
+    *,
+    verdict: Verdict,
+    healed: bool,
+    heal_attempts: int,
+    patches: list[dict[str, Any]],
+    artifacts_dir: Path,
+) -> None:
+    """Stamp heal outcome on the Verdict and persist to disk.
+
+    Orchestrator writes verdict.json during each attempt, so the on-disk
+    copy is stale by the time the heal loop finishes. Re-write here so
+    consumers see healed / heal_attempts / healing_patches reflected.
+    """
+    verdict.healed = healed
+    verdict.heal_attempts = heal_attempts
+    verdict.healing_patches = list(patches)
+    verdict.write(artifacts_dir / "verdict.json")
 
 
 def _persist_patch(
