@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1.7
+# Dockerfile.shadow — builds the devflow-shadow-runner OCI image.
+#
+# This image is used by shadow_runner.py (devflow hooks) to spawn an
+# ephemeral, hermetic, network-isolated container per verify run.
+#
+# Published to:
+#   ghcr.io/viniciuscffreitas/devflow-shadow-runner:sha-<SHA>
+#   ghcr.io/viniciuscffreitas/devflow-shadow-runner:latest
+#
+# The Paperweight container pins this image via ENV DEVFLOW_SHADOW_IMAGE
+# (set by infra/devflow/shadow-runner.lock + scripts/bump-shadow-runner.sh).
+FROM python:3.12-slim AS base
+
+ARG TARGETARCH
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install system dependencies:
+#   - git: required by devflow_sandbox workspace operations
+#   - curl + ca-certificates: required for health checks / API calls
+#   - docker.io CLI: so the container can interact with the mounted Docker socket
+#     when running nested sub-sandboxes (rare but supported)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        git \
+        curl \
+        ca-certificates \
+        docker.io \
+ && rm -rf /var/lib/apt/lists/*
+
+# Install Python test runners and static analysis tools used inside the sandbox
+RUN pip install --no-cache-dir \
+        "pytest==8.3.3" \
+        "pyyaml==6.0.2" \
+        "ast-grep-cli==0.32.3"
+
+# Install the devflow_sandbox package itself
+WORKDIR /app
+COPY pyproject.toml uv.lock* ./
+COPY src/ src/
+
+# Install uv for fast dependency resolution (matches Paperweight convention)
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN uv sync --frozen --no-dev 2>/dev/null || pip install --no-cache-dir -e .
+
+# Non-root runner user — mirrors the pattern in devflow/Dockerfile.shadow
+RUN groupadd --gid 1000 runner \
+ && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash runner
+
+USER 1000:1000
+
+# Default: report the installed package version (used by health checks)
+ENTRYPOINT ["python", "-m", "devflow_sandbox"]
+CMD ["--help"]
