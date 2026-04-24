@@ -340,3 +340,24 @@ class TestFlattenSingleSource:
         ws.materialize()
         assert (ws.root / "sandbox.yaml").exists()
         assert (ws.root / "sandbox.lock.yaml").exists()
+
+    def test_workspace_nested_in_source_does_not_recurse(
+        self, project_dir: Path
+    ) -> None:
+        # Regression: devflow-init places the workspace at
+        # ``<project>/.devflow/artifacts/workspace``. Materialize must not copy
+        # the workspace into itself (previously ate the disk in seconds).
+        nested_root = project_dir / ".devflow" / "artifacts" / "workspace"
+        ws = WorkspaceCopy(
+            root=nested_root,
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir],
+        )
+        ws.materialize()
+        assert (nested_root / "sandbox.yaml").exists()
+        assert (nested_root / "src" / "a.py").exists()
+        # The ``.devflow`` parent is copied, but the workspace directory itself
+        # is pruned so the tree does not contain itself.
+        inner = nested_root / ".devflow" / "artifacts" / "workspace"
+        assert not inner.exists(), "workspace was copied into itself"
