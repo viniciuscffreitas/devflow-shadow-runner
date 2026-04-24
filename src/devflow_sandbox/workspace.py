@@ -10,6 +10,11 @@ falhos. Se não usar, evita destruição acidental.
 Segurança: ``apply_file_rewrites`` rejeita paths com ``..`` ou absolutos
 para prevenir patch injection (LLM comprometido tentando escrever em
 ``/etc/passwd`` é bloqueado aqui, não confiamos na boa-fé do proposer).
+
+Layout (2026-04-24): para single-source, contents são copiados direto para
+``root/*`` — garante que sandbox.yaml authored para o layout real do repo
+(ex.: ``command: hooks/tests``, ``mounts.host: '.'``) funcione 1:1 dentro
+do bunker. Multi-source continua namespaced (``root/<src_name>/...``).
 """
 
 from __future__ import annotations
@@ -37,17 +42,24 @@ class FileRewrite:
 class WorkspaceCopy:
     """Árvore temporária com config + lock + sources.
 
-    Cria estrutura:
+    Single-source (default, ``flatten_single_source=True``):
         root/
-          sandbox.yaml       <- cópia de original_config
-          sandbox.lock.yaml  <- cópia de original_lock
-          <src_name>/        <- cópia 1:1 de cada original_sources[i]
+          sandbox.yaml
+          sandbox.lock.yaml
+          <contents-of-original_sources[0]>/...
+
+    Multi-source OR ``flatten_single_source=False``:
+        root/
+          sandbox.yaml
+          sandbox.lock.yaml
+          <src_name>/        <- cópia namespaced de cada original_sources[i]
     """
 
     root: Path
     original_config: Path
     original_lock: Path
     original_sources: list[Path]
+    flatten_single_source: bool = True
     _materialized: bool = field(default=False)
 
     @property
@@ -59,7 +71,13 @@ class WorkspaceCopy:
         return self.root / self.original_lock.name
 
     @property
+    def _is_flat(self) -> bool:
+        return self.flatten_single_source and len(self.original_sources) == 1
+
+    @property
     def source_paths(self) -> list[Path]:
+        if self._is_flat:
+            return [self.root]
         return [self.root / s.name for s in self.original_sources]
 
     def materialize(self) -> None:
@@ -68,11 +86,22 @@ class WorkspaceCopy:
         self.root.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.original_config, self.config_path)
         shutil.copy2(self.original_lock, self.lock_path)
-        for src in self.original_sources:
-            dest = self.root / src.name
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(src, dest)
+        if self._is_flat:
+            src = self.original_sources[0]
+            for entry in src.iterdir():
+                dest = self.root / entry.name
+                if entry.is_dir():
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    shutil.copytree(entry, dest)
+                else:
+                    shutil.copy2(entry, dest)
+        else:
+            for src in self.original_sources:
+                dest = self.root / src.name
+                if dest.exists():
+                    shutil.rmtree(dest)
+                shutil.copytree(src, dest)
         self._materialized = True
 
     def apply_file_rewrites(self, rewrites: list[FileRewrite]) -> None:

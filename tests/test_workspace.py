@@ -78,6 +78,7 @@ class TestMaterialize:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         # Mutate workspace copy
@@ -93,6 +94,7 @@ class TestMaterialize:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         assert ws.config_path == ws.root / "sandbox.yaml"
@@ -109,6 +111,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         ws.apply_file_rewrites(
@@ -124,6 +127,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         ws.apply_file_rewrites(
@@ -143,6 +147,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         ws.apply_file_rewrites(
@@ -160,6 +165,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         with pytest.raises(SandboxError, match=r"(?i)fora|escape|\.\."):
@@ -175,6 +181,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         ws.materialize()
         with pytest.raises(SandboxError, match=r"(?i)absolut"):
@@ -190,6 +197,7 @@ class TestApplyFileRewrites:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         )
         with pytest.raises(SandboxError, match=r"(?i)materialize"):
             ws.apply_file_rewrites(
@@ -236,7 +244,99 @@ class TestContextManager:
             original_config=project_dir / "sandbox.yaml",
             original_lock=project_dir / "sandbox.lock.yaml",
             original_sources=[project_dir / "src"],
+            flatten_single_source=False,
         ) as ws:
             assert ws.root.exists()
             assert (ws.root / "src" / "a.py").exists()
         assert not ws_root.exists()
+
+
+class TestFlattenSingleSource:
+    """Since 2026-04-24 the default single-source layout is flat: contents of
+    the user's source directory land directly at workspace root. Makes
+    ``sandbox.yaml`` authored for the repo's real layout (``command:
+    hooks/tests``, ``mounts.host: '.'``) work 1:1 inside the bunker.
+    """
+
+    def test_single_source_flat_by_default(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        # contents of src land at root — no `src/` subdir
+        assert (ws.root / "a.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+        assert (ws.root / "pkg" / "b.py").exists()
+        assert not (ws.root / "src").exists()
+
+    def test_single_source_source_paths_points_at_root(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        assert ws.source_paths == [ws.root]
+
+    def test_single_source_legacy_namespaced_when_flag_disabled(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+            flatten_single_source=False,
+        )
+        ws.materialize()
+        assert (ws.root / "src" / "a.py").exists()
+        assert ws.source_paths == [ws.root / "src"]
+
+    def test_multi_source_stays_namespaced_regardless_of_flag(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        # flatten_single_source=True but two sources → named subdirs preserved.
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src", project_dir / "tests"],
+        )
+        ws.materialize()
+        assert (ws.root / "src" / "a.py").exists()
+        assert (ws.root / "tests" / "t.py").exists()
+        assert ws.source_paths == [ws.root / "src", ws.root / "tests"]
+
+    def test_flat_rewrites_use_repo_relative_paths(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        ws.apply_file_rewrites([FileRewrite(path="a.py", content="VALUE = 9\n")])
+        assert (ws.root / "a.py").read_text(encoding="utf-8") == "VALUE = 9\n"
+
+    def test_flat_does_not_copy_lock_into_source_tree(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        # sandbox.yaml/lock stay at workspace root (not duplicated into flat tree).
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        assert (ws.root / "sandbox.yaml").exists()
+        assert (ws.root / "sandbox.lock.yaml").exists()
