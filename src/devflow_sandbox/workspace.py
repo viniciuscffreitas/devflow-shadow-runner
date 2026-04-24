@@ -86,22 +86,41 @@ class WorkspaceCopy:
         self.root.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.original_config, self.config_path)
         shutil.copy2(self.original_lock, self.lock_path)
+        # The workspace root frequently lives inside a source dir (e.g.
+        # ``<project>/.devflow/artifacts/workspace``). Without this guard,
+        # ``copytree`` happily descends into itself and fills the disk.
+        root_resolved = self.root.resolve()
+
+        def _is_self(entry: Path) -> bool:
+            try:
+                return entry.resolve() == root_resolved
+            except OSError:
+                return False
+
+        def _ignore_self(dir_path: str, names: list[str]) -> list[str]:
+            dir_resolved = Path(dir_path).resolve()
+            return [n for n in names if (dir_resolved / n).resolve() == root_resolved]
+
         if self._is_flat:
             src = self.original_sources[0]
             for entry in src.iterdir():
+                if _is_self(entry):
+                    continue
                 dest = self.root / entry.name
                 if entry.is_dir():
                     if dest.exists():
                         shutil.rmtree(dest)
-                    shutil.copytree(entry, dest)
+                    shutil.copytree(entry, dest, ignore=_ignore_self)
                 else:
                     shutil.copy2(entry, dest)
         else:
             for src in self.original_sources:
+                if _is_self(src):
+                    continue
                 dest = self.root / src.name
                 if dest.exists():
                     shutil.rmtree(dest)
-                shutil.copytree(src, dest)
+                shutil.copytree(src, dest, ignore=_ignore_self)
         self._materialized = True
 
     def apply_file_rewrites(self, rewrites: list[FileRewrite]) -> None:
