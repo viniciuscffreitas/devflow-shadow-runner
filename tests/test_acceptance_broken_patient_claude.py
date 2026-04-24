@@ -77,9 +77,10 @@ def _host_arch() -> str:
     return "x86_64"
 
 
+# Flat-layout bunker (2026-04-24): mount `.` at `/app`, read `/app/value.txt`.
 _TEST_CMD = (
-    'test "$(cat /app/src/value.txt)" = "42" '
-    '|| { echo "FAIL expected=42 got=$(cat /app/src/value.txt)" >&2; exit 1; }'
+    'test "$(cat /app/value.txt)" = "42" '
+    '|| { echo "FAIL expected=42 got=$(cat /app/value.txt)" >&2; exit 1; }'
 )
 
 
@@ -89,28 +90,28 @@ def broken_patient_claude(tmp_path: Path) -> dict[str, Path]:
     workspace and wiki rooted in tmp_path so Claude's proposal history is
     isolated per test run."""
     arch = _host_arch()
-    (tmp_path / "sandbox.yaml").write_text(
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "sandbox.yaml").write_text(
         "runner:\n"
         "  image_ref: runner\n"
         f'  command: ["sh", "-c", {_TEST_CMD!r}]\n'
         "  timeout_seconds: 60\n"
         "mounts:\n"
-        "  - host: ./src\n"
-        "    container: /app/src\n"
+        "  - host: .\n"
+        "    container: /app\n"
         "    readonly: true\n",
         encoding="utf-8",
     )
-    (tmp_path / "sandbox.lock.yaml").write_text(
+    (project / "sandbox.lock.yaml").write_text(
         f"version: 1\nimages:\n  runner:\n    {arch}: alpine@{_ALPINE_DIGEST}\n",
         encoding="utf-8",
     )
-    src = tmp_path / "src"
-    src.mkdir()
-    (src / "value.txt").write_text("0\n", encoding="utf-8")
+    (project / "value.txt").write_text("0\n", encoding="utf-8")
     return {
-        "config": tmp_path / "sandbox.yaml",
-        "lock": tmp_path / "sandbox.lock.yaml",
-        "src": src,
+        "config": project / "sandbox.yaml",
+        "lock": project / "sandbox.lock.yaml",
+        "src": project,
         "wiki": tmp_path / "wiki",
         "artifacts": tmp_path / "out",
         "workspace": tmp_path / "workspace",
