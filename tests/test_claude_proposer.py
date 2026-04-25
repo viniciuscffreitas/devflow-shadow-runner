@@ -52,10 +52,9 @@ class TestPromptConstruction:
         captured: list[str] = []
 
         def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
-            # primeiro argumento posicional é a lista de comando
             cmd = args[0] if args else kwargs.get("args")
-            # O prompt é o último elemento do comando
-            captured.append(cmd[-1])  # type: ignore[index]
+            # Prompt now flows through stdin (`claude -p -`) instead of argv.
+            captured.append(kwargs.get("input", ""))  # type: ignore[arg-type]
             return subprocess.CompletedProcess(
                 args=cmd, returncode=0, stdout=_make_valid_response(), stderr=""
             )
@@ -78,7 +77,7 @@ class TestPromptConstruction:
 
         def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
             cmd = args[0] if args else kwargs.get("args")
-            captured.append(cmd[-1])  # type: ignore[index]
+            captured.append(kwargs.get("input", ""))  # type: ignore[arg-type]
             return subprocess.CompletedProcess(
                 args=cmd, returncode=0, stdout=_make_valid_response(), stderr=""
             )

@@ -16,6 +16,7 @@ o próximo patch ou desiste graciosamente.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -27,6 +28,20 @@ from devflow_sandbox.orchestrator import HealContext
 from devflow_sandbox.workspace import FileRewrite
 
 
+def _debug_log(stage: str, payload: str) -> None:
+    """Append diagnostic to ``$DEVFLOW_HEAL_DEBUG`` when set. No-op otherwise."""
+    dest = os.environ.get("DEVFLOW_HEAL_DEBUG")
+    if not dest:
+        return
+    try:
+        with open(dest, "a", encoding="utf-8") as fh:
+            fh.write(f"\n===== {stage} =====\n")
+            fh.write(payload)
+            fh.write("\n")
+    except OSError:
+        pass
+
+
 @dataclass(slots=True)
 class ClaudeSubprocessProposer:
     """Proposer que invoca ``claude -p`` como subprocess."""
@@ -34,28 +49,54 @@ class ClaudeSubprocessProposer:
     source_dirs: list[Path]
     workspace_root: Path
     claude_binary: str = "claude"
-    timeout_seconds: int = 120
+    # Large source trees (Flutter repos hit the 512 KiB prompt cap routinely)
+    # need several minutes of inference wall-clock. 120s was the cause of the
+    # 2026-04-24 mom-ease heal failure (prompt 522 KB → timed out mid-response).
+    timeout_seconds: int = 600
 
     def __call__(self, context: HealContext) -> PatchResponse | None:
         prompt = _build_prompt(context=context, source_dirs=self.source_dirs)
+        # Null bytes in file content (valid UTF-8 but rare in source) confuse
+        # the CLI's line-based prompt reader. Strip them from stdin — the
+        # healer never needs to transmit literal NULs.
+        prompt = prompt.replace("\x00", "")
+        # ``claude -p -`` reads the prompt from stdin instead of argv. argv
+        # rejects embedded null bytes and has a kernel-imposed size cap
+        # (ARG_MAX, ~256 KiB on macOS). Flutter source trees and compile-error
+        # dumps trip both limits; stdin has neither constraint.
+        _debug_log("PROMPT", f"len={len(prompt)}\n{prompt[:2000]}\n...\n{prompt[-1000:]}")
         try:
             result = subprocess.run(
-                [self.claude_binary, "-p", prompt],
+                [self.claude_binary, "-p", "-"],
+                input=prompt,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
                 check=False,
             )
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        except subprocess.TimeoutExpired as exc:
+            _debug_log("TIMEOUT", f"after {self.timeout_seconds}s: {exc}")
             return None
+        except (FileNotFoundError, OSError) as exc:
+            _debug_log("SPAWN_FAIL", f"{type(exc).__name__}: {exc}")
+            return None
+
+        _debug_log(
+            "SUBPROCESS_RESULT",
+            f"rc={result.returncode}\n---stdout---\n{result.stdout}\n---stderr---\n{result.stderr}",
+        )
 
         if result.returncode != 0:
             return None
 
         parsed = _extract_json_object(result.stdout)
         if parsed is None:
+            _debug_log("JSON_PARSE_FAIL", result.stdout[:4000])
             return None
-        return _parse_and_filter_patch(parsed)
+        patch = _parse_and_filter_patch(parsed)
+        if patch is None:
+            _debug_log("PATCH_FILTER_FAIL", json.dumps(parsed)[:4000])
+        return patch
 
 
 _PROMPT_TEMPLATE = """Você é um agente de self-healing de testes em sandbox hermético.
@@ -112,7 +153,10 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 def _build_prompt(*, context: HealContext, source_dirs: list[Path]) -> str:
-    files_block = _render_files_block(source_dirs)
+    referenced = _extract_referenced_paths(
+        context.stderr_tail + "\n" + context.stdout_tail,
+    )
+    files_block = _render_files_block(source_dirs, referenced=referenced)
     return _PROMPT_TEMPLATE.format(
         snapshot_hash=context.snapshot_hash,
         arch=context.arch,
@@ -125,8 +169,58 @@ def _build_prompt(*, context: HealContext, source_dirs: list[Path]) -> str:
     )
 
 
-def _render_files_block(source_dirs: list[Path]) -> str:
+# Matches common compile-error path forms:
+#   packages/me_core/lib/.../file.dart:96:17
+#   /app/test/unit/foo_test.dart:12:3
+#   lib/src/widget.dart line 63
+# The leading segment may or may not have /app/ (sandbox mount) — strip it.
+_PATH_REF_RE = re.compile(
+    r"(?:/app/)?((?:[\w./-]+)\.(?:dart|py|ts|tsx|js|jsx|go|rs))(?::\d+)?",
+)
+
+
+def _extract_referenced_paths(log: str) -> set[str]:
+    """Pull file paths cited in compile/test errors. Empty set → render full tree."""
+    hits: set[str] = set()
+    for match in _PATH_REF_RE.finditer(log):
+        raw = match.group(1)
+        if ".." in raw or raw.startswith("/"):
+            continue
+        hits.add(raw.lstrip("./"))
+    return hits
+
+
+# Directories that explode the prompt without helping the model: build outputs,
+# vendored deps, local caches. Kept as path segments so we match at any depth.
+_EXCLUDED_DIR_SEGMENTS = frozenset({
+    ".git",
+    ".dart_tool",
+    "build",
+    "node_modules",
+    ".pub-cache",
+    "dist",
+    "coverage",
+    ".next",
+    ".venv",
+    "__pycache__",
+    ".devflow",
+})
+
+_MAX_FILE_BYTES = 64 * 1024
+_MAX_BLOCK_BYTES = 512 * 1024
+
+
+def _render_files_block(
+    source_dirs: list[Path],
+    *,
+    referenced: set[str] | None = None,
+) -> str:
+    """Render source block. When ``referenced`` is non-empty, only include files
+    whose relative path matches (keeps Flutter prompts well under the cap +
+    focuses the model on the files the compiler complained about).
+    """
     chunks: list[str] = []
+    total = 0
     for src_dir in source_dirs:
         if not src_dir.exists():
             continue
@@ -134,10 +228,25 @@ def _render_files_block(source_dirs: list[Path]) -> str:
             chunks.append(_render_single_file(src_dir, src_dir.name))
             continue
         for p in sorted(src_dir.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(src_dir).as_posix()
-                label = f"{src_dir.name}/{rel}"
-                chunks.append(_render_single_file(p, label))
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src_dir).as_posix()
+            if any(seg in _EXCLUDED_DIR_SEGMENTS for seg in rel.split("/")):
+                continue
+            if referenced and not any(rel.endswith(r) or r.endswith(rel) for r in referenced):
+                continue
+            try:
+                if p.stat().st_size > _MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            label = f"{src_dir.name}/{rel}"
+            rendered = _render_single_file(p, label)
+            total += len(rendered)
+            if total > _MAX_BLOCK_BYTES:
+                chunks.append("_(remaining files truncated — prompt budget)_\n")
+                return "\n".join(chunks)
+            chunks.append(rendered)
     return "\n".join(chunks) if chunks else "_(nenhum arquivo fonte)_"
 
 
