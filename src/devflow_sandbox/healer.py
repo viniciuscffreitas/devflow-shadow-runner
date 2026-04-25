@@ -301,11 +301,14 @@ def _persist_patch(
             continue
         first, *rest = parts
         original_bytes = b""
+        original_path: Path | None = None
         src_dir = next((s for s in source_dirs if s.name == first), None)
         if src_dir is not None and rest:
             original_path = src_dir.joinpath(*rest)
-            if original_path.is_file():
-                original_bytes = original_path.read_bytes()
+        elif src_dir is None and source_dirs:
+            original_path = source_dirs[0].joinpath(*parts)
+        if original_path is not None and original_path.is_file():
+            original_bytes = original_path.read_bytes()
         original_text = original_bytes.decode("utf-8", errors="replace")
         new_text = rewrite.content
         diff_lines = difflib.unified_diff(

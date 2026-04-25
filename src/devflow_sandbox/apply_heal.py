@@ -58,17 +58,49 @@ class ApplyPlan:
 
 
 def _resolve_host_path(path_field: str, source_roots: list[Path]) -> Path:
+    """Resolve a verdict ``path`` field to an absolute host path.
+
+    Resolution order (the healer + ClaudeProposer emit any of these shapes):
+
+    1. ``<source_root_name>/<rel>`` — first segment matches a source root by
+       name; remainder is joined onto that root.
+    2. ``<rel>`` — no segment matches any source root. Joined onto the FIRST
+       source root if it resolves to an existing file.
+    3. Heuristic fallback — if neither (1) nor (2) lands on an existing
+       file, walk every source root recursively and match by basename. The
+       first file whose name equals the patch basename wins. Resolves the
+       common "patch path uses a synthetic prefix the host doesn't know"
+       case (e.g. patch says ``project/app.py``, host has ``app.py`` only).
+    """
     rel = Path(path_field)
     parts = rel.parts
     if not parts:
         raise MissingPatchArtifactError(f"empty path field in entry: {path_field!r}")
+    if not source_roots:
+        raise MissingPatchArtifactError(
+            f"no source roots configured for path {path_field!r}"
+        )
+
     first, *rest = parts
     root = next((s for s in source_roots if s.name == first), None)
-    if root is None:
-        raise MissingPatchArtifactError(
-            f"no source root named {first!r} (have: {[s.name for s in source_roots]})"
-        )
-    return root.joinpath(*rest)
+    if root is not None:
+        candidate = root.joinpath(*rest) if rest else root
+        if candidate.is_file() or not candidate.exists():
+            return candidate
+
+    direct = source_roots[0].joinpath(*parts)
+    if direct.is_file():
+        return direct
+
+    basename = rel.name
+    for src in source_roots:
+        if not src.is_dir():
+            continue
+        for found in src.rglob(basename):
+            if found.is_file():
+                return found
+
+    return direct
 
 
 def apply_heal_entry(

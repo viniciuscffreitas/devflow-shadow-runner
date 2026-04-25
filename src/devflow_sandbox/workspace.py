@@ -129,7 +129,7 @@ class WorkspaceCopy:
                 "apply_file_rewrites chamado antes de materialize()."
             )
         for r in rewrites:
-            target = _safe_resolve(self.root, r.path)
+            target = self._resolve_rewrite_path(r.path)
             target.parent.mkdir(parents=True, exist_ok=True)
             # IMPORTANTE: escrevemos bytes crus para evitar tradução
             # automática \n -> \r\n do Python no Windows. O container
@@ -137,6 +137,29 @@ class WorkspaceCopy:
             # vazaria bugs sutis (ex.: 'test "$(cat x)" = "42"' vira
             # comparação com "42\r").
             target.write_bytes(r.content.encode("utf-8"))
+
+    def _resolve_rewrite_path(self, raw: str) -> Path:
+        """Resolve a proposer-emitted path to a workspace-absolute path.
+
+        The model frequently emits ``<source_basename>/<rel>`` even when
+        the workspace is flat (single source flattened to the root). When
+        that synthetic prefix doesn't match an existing file, strip it
+        and retry against the workspace root before falling through to
+        the literal resolution. Heuristic last resort: search by basename.
+        """
+        candidate = _safe_resolve(self.root, raw)
+        if candidate.exists() or self._is_flat is False:
+            return candidate
+        rel = Path(raw)
+        parts = rel.parts
+        if len(parts) >= 2:
+            stripped = _safe_resolve(self.root, str(Path(*parts[1:])))
+            if stripped.exists():
+                return stripped
+        for found in self.root.rglob(rel.name):
+            if found.is_file():
+                return found
+        return candidate
 
     def cleanup(self) -> None:
         if self.root.exists():

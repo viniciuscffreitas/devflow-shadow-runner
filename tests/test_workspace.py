@@ -361,3 +361,119 @@ class TestFlattenSingleSource:
         # is pruned so the tree does not contain itself.
         inner = nested_root / ".devflow" / "artifacts" / "workspace"
         assert not inner.exists(), "workspace was copied into itself"
+
+
+class TestResolveRewritePathHeuristics:
+    """Regressions for the proposer-path resolver.
+
+    The Claude proposer often emits ``<source_basename>/<rel>`` even when
+    the workspace is flat (single-source flattened to root). Without the
+    strip-prefix + rglob heuristic, the rewrite would land at the synthetic
+    path and fail to fix the real file. These tests pin the heuristic in
+    place for both flat and nested layouts.
+    """
+
+    def test_flat_strips_synthetic_source_prefix(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        # Proposer emits "src/a.py" but workspace is flat → real path is "a.py".
+        ws.apply_file_rewrites(
+            [FileRewrite(path="src/a.py", content="VALUE = 99\n")]
+        )
+        assert (ws.root / "a.py").read_text(encoding="utf-8") == "VALUE = 99\n"
+        assert not (ws.root / "src").exists()
+
+    def test_flat_rglob_fallback_matches_basename(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        # Proposer emits "wrong/path/b.py" — basename matches pkg/b.py via rglob.
+        ws.apply_file_rewrites(
+            [FileRewrite(path="wrong/path/b.py", content="x = 99\n")]
+        )
+        assert (ws.root / "pkg" / "b.py").read_text(encoding="utf-8") == "x = 99\n"
+
+    def test_flat_literal_path_matches_when_exact(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        # Literal path resolves directly — heuristic is a no-op when file exists.
+        ws.apply_file_rewrites([FileRewrite(path="a.py", content="V = 7\n")])
+        assert (ws.root / "a.py").read_text(encoding="utf-8") == "V = 7\n"
+
+    def test_flat_unknown_path_creates_literal(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+        )
+        ws.materialize()
+        # New file with no basename match: heuristic falls through to literal.
+        ws.apply_file_rewrites(
+            [FileRewrite(path="brand_new_module.py", content="NEW\n")]
+        )
+        assert (
+            ws.root / "brand_new_module.py"
+        ).read_text(encoding="utf-8") == "NEW\n"
+
+    def test_nested_layout_keeps_literal_semantics(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        # flatten_single_source=False → heuristic must NOT strip the prefix,
+        # because "src/a.py" really is the right path under the namespaced layout.
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src"],
+            flatten_single_source=False,
+        )
+        ws.materialize()
+        ws.apply_file_rewrites(
+            [FileRewrite(path="src/a.py", content="VALUE = 5\n")]
+        )
+        assert (ws.root / "src" / "a.py").read_text(encoding="utf-8") == "VALUE = 5\n"
+        assert not (ws.root / "a.py").exists()
+
+    def test_multi_source_layout_stays_literal(
+        self, project_dir: Path, tmp_path: Path
+    ) -> None:
+        # Two sources → namespaced regardless of flag. Heuristic must
+        # preserve "src/a.py" as the real target.
+        ws = WorkspaceCopy(
+            root=tmp_path / "ws",
+            original_config=project_dir / "sandbox.yaml",
+            original_lock=project_dir / "sandbox.lock.yaml",
+            original_sources=[project_dir / "src", project_dir / "tests"],
+        )
+        ws.materialize()
+        ws.apply_file_rewrites(
+            [
+                FileRewrite(path="src/a.py", content="A2\n"),
+                FileRewrite(path="tests/t.py", content="T2\n"),
+            ]
+        )
+        assert (ws.root / "src" / "a.py").read_text(encoding="utf-8") == "A2\n"
+        assert (ws.root / "tests" / "t.py").read_text(encoding="utf-8") == "T2\n"

@@ -137,15 +137,51 @@ class TestApplyHealEntry:
                 entry, artifacts_dir=artifacts, source_roots=[source_root]
             )
 
-    def test_rejects_unknown_source_root(self, tmp_path: Path) -> None:
-        source_root, artifacts, entry = _build_artifacts(
-            tmp_path, "src_root", "app.py",
-            original="x\n", rewritten="y\n",
+    def test_unknown_first_segment_falls_back_to_first_source_root(
+        self, tmp_path: Path,
+    ) -> None:
+        """Path whose first segment doesn't match any source-root name resolves
+        relative to the FIRST source root. Common case: ClaudeProposer emits
+        ``app.py`` (workspace-relative) instead of ``src_root/app.py``.
+        """
+        source_root = tmp_path / "src_root"
+        (source_root).mkdir()
+        target_rel = "unknown_root/app.py"
+        (source_root / "unknown_root").mkdir()
+        (source_root / target_rel).write_text("x\n", encoding="utf-8")
+
+        artifacts = tmp_path / "artifacts"
+        stored = artifacts / "patches" / "attempt-1" / "files" / target_rel
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(b"y\n")
+        entry = {
+            "attempt": 1,
+            "files": [{
+                "path": target_rel,
+                "stored_relpath": str(stored.relative_to(artifacts)),
+                "baseline_sha256": hashlib.sha256(b"x\n").hexdigest(),
+            }],
+        }
+        result = apply_heal_entry(
+            entry, artifacts_dir=artifacts, source_roots=[source_root]
         )
-        entry["files"][0]["path"] = "unknown_root/app.py"
+        assert result.applied[0].host_path == source_root / target_rel
+        assert (source_root / target_rel).read_text() == "y\n"
+
+    def test_no_source_roots_raises(self, tmp_path: Path) -> None:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        entry = {
+            "attempt": 1,
+            "files": [{
+                "path": "app.py",
+                "stored_relpath": "patches/attempt-1/files/app.py",
+                "baseline_sha256": "0" * 64,
+            }],
+        }
         with pytest.raises(MissingPatchArtifactError):
             apply_heal_entry(
-                entry, artifacts_dir=artifacts, source_roots=[source_root]
+                entry, artifacts_dir=artifacts, source_roots=[]
             )
 
     def test_empty_files_list_raises(self, tmp_path: Path) -> None:

@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+#
+# devflow-shadow-runner:flutter-stable
+#
+# Base image for Flutter/Dart shadow tests. Provides:
+#   - Flutter stable SDK at /opt/flutter (licenses pre-accepted)
+#   - `flutter` and `dart` on PATH
+#   - Warm pub cache and Dart SDK bootstrap (runtime `flutter pub get` skips the cold download)
+#   - uid/gid 1000 `runner` user owning /opt/flutter and /home/runner (so the sandbox can run as 1000:1000)
+
+FROM debian:bookworm-slim
+
+ARG FLUTTER_VERSION=3.41.7
+ARG FLUTTER_CHANNEL=stable
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    FLUTTER_ROOT=/opt/flutter \
+    PUB_CACHE=/home/runner/.pub-cache \
+    PATH=/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        unzip \
+        xz-utils \
+        zip \
+        libglu1-mesa \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 runner \
+ && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash runner \
+ && mkdir -p ${PUB_CACHE} ${FLUTTER_ROOT} \
+ && chown -R 1000:1000 /home/runner ${FLUTTER_ROOT}
+
+USER 1000:1000
+WORKDIR /home/runner
+
+# Install Flutter SDK. The official tarball ships with dart-sdk already resolved,
+# which is why we avoid the git-clone path (that one triggers a cold dart bootstrap
+# at first invocation and doubles our cold-start latency).
+RUN set -eux; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        arm64) ARCH_SUFFIX="arm64" ;; \
+        amd64) ARCH_SUFFIX="x64"   ;; \
+        *)     echo "Unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    URL="https://storage.googleapis.com/flutter_infra_release/releases/${FLUTTER_CHANNEL}/linux/flutter_linux_${FLUTTER_VERSION}-${FLUTTER_CHANNEL}.tar.xz"; \
+    if [ "$ARCH_SUFFIX" = "arm64" ]; then \
+        # Flutter does not publish official Linux arm64 tarballs; use git clone fallback.
+        git clone --depth 1 --branch ${FLUTTER_VERSION} https://github.com/flutter/flutter.git ${FLUTTER_ROOT}; \
+    else \
+        curl -fsSL "$URL" | tar -xJ -C /opt; \
+    fi; \
+    git config --global --add safe.directory ${FLUTTER_ROOT}; \
+    flutter config --no-analytics; \
+    flutter --version; \
+    flutter precache --universal --no-android --no-ios --no-web --no-linux --no-macos --no-windows --no-fuchsia; \
+    dart --disable-analytics
+
+WORKDIR /app
+
+CMD ["bash", "/app/shadow.sh"]

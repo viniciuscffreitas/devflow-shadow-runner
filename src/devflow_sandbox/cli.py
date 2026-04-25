@@ -21,6 +21,7 @@ from devflow_sandbox.claude_proposer import ClaudeSubprocessProposer
 from devflow_sandbox.errors import SandboxError
 from devflow_sandbox.healer import SelfHealer
 from devflow_sandbox.orchestrator import Orchestrator
+from devflow_sandbox.scaffold import scaffold_sandbox_yaml
 
 app = typer.Typer(
     name="devflow_sandbox",
@@ -199,10 +200,12 @@ def heal_cmd(
 
 @app.command()
 def lock(
-    config: Annotated[Path, typer.Option("--config", help="Caminho do sandbox.yaml")],
+    config: Annotated[
+        Path, typer.Option("--config", help="Caminho do sandbox.yaml")
+    ] = Path("sandbox.yaml"),
     output: Annotated[
         Path, typer.Option("--output", help="Caminho destino do sandbox.lock.yaml")
-    ],
+    ] = Path("sandbox.lock.yaml"),
     image: Annotated[
         list[str] | None,
         typer.Option(
@@ -223,6 +226,16 @@ def lock(
             ),
         ),
     ] = None,
+    scaffold: Annotated[
+        bool,
+        typer.Option(
+            "--scaffold/--no-scaffold",
+            help=(
+                "Se sandbox.yaml não existir, gera um stub básico "
+                "(stack auto-detectada) antes de resolver o lock."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Resolve tags -> digests e escreve sandbox.lock.yaml.
 
@@ -233,6 +246,32 @@ def lock(
         qual imagem real o lock deve pinar.
     """
     from devflow_sandbox.lock import parse_image_override, resolve_and_write
+
+    if not config.exists():
+        if not scaffold and not _stdin_can_prompt():
+            typer.echo(
+                f"[lock] {config} não existe. Re-execute com --scaffold para "
+                "gerar um stub básico baseado nos arquivos do diretório.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not scaffold:
+            answer = typer.prompt(
+                f"{config} não encontrado. Gerar stub agora?",
+                default="y", show_default=True,
+            )
+            if answer.strip().lower() not in ("y", "yes", "s", "sim"):
+                typer.echo("[lock] cancelado.", err=True)
+                raise typer.Exit(code=2)
+        scaffold_path, image_default, notes = scaffold_sandbox_yaml(config)
+        typer.echo(f"[lock] scaffold escrito: {scaffold_path}")
+        for note in notes:
+            typer.echo(f"[lock] {note}")
+        if not (image or []):
+            image = [f"runner={image_default}"]
+            typer.echo(
+                f"[lock] usando override default --image runner={image_default}"
+            )
 
     image_list = image or []
     arch_list = arch or []
@@ -259,6 +298,15 @@ def lock(
         f"lock written: {output} "
         f"(images={len(resolved.images)}, arches={[a.name for a in arches]})"
     )
+
+
+def _stdin_can_prompt() -> bool:
+    """True iff stdin is a TTY — guards interactive prompts in CI."""
+    import sys
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, OSError):
+        return False
 
 
 def _arch_from_name(name: str) -> Arch:
